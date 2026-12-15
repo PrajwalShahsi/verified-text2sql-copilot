@@ -1,0 +1,172 @@
+version: "1.0"
+warehouse_engine: duckdb
+database_file: data/warehouse.duckdb
+dataset: olist_brazilian_ecommerce
+currency: BRL
+notes:
+  - All Silver tables pass strict Pandera Polars schemas and referential integrity checks before loading.
+  - Physical buyers are keyed by customer_unique_id (customers.customer_id is an order-scoped key in Olist).
+  - Late deliveries compare CAST(order_delivered_customer_date AS DATE) > CAST(order_estimated_delivery_date AS DATE) because Olist stores estimated dates at 00:00:00 midnight.
+  - Reviews are pre-aggregated to order_id before joining line items to eliminate multi-review fan-out.
+
+marts:
+  mart_daily_kpis:
+    sql_file: sql/marts/01_mart_daily_kpis.sql
+    description: Daily commercial and fulfillment KPIs over a continuous calendar date spine with rolling windows and WoW/MoM deltas.
+    grain: 1 row per calendar order_date
+    primary_key: [order_date]
+    verified_kpis:
+      daily_gmv: "SUM(price + freight_value) WHERE order_status NOT IN ('canceled', 'unavailable')"
+      aov: "daily_gmv / NULLIF(order_count, 0)"
+      gmv_7d_avg: "AVG(daily_gmv) OVER (ORDER BY order_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)"
+      gmv_28d_avg: "AVG(daily_gmv) OVER (ORDER BY order_date ROWS BETWEEN 27 PRECEDING AND CURRENT ROW)"
+      gmv_wow_pct: "(daily_gmv - LAG(daily_gmv, 7)) / NULLIF(LAG(daily_gmv, 7), 0)"
+      gmv_mom_pct: "(daily_gmv - LAG(daily_gmv, 28)) / NULLIF(LAG(daily_gmv, 28), 0)"
+      late_delivery_rate: "late_orders::DOUBLE / NULLIF(delivered_orders, 0)"
+    columns:
+      - {name: order_date, type: DATE, description: Calendar purchase date}
+      - {name: daily_gmv, type: DOUBLE, description: Gross merchandise value (item price + freight) in BRL}
+      - {name: item_revenue, type: DOUBLE, description: Product price revenue excluding freight in BRL}
+      - {name: freight_value, type: DOUBLE, description: Total shipping freight billed in BRL}
+      - {name: order_count, type: BIGINT, description: Distinct commercial (non-canceled/unavailable) orders}
+      - {name: active_buyers, type: BIGINT, description: Distinct customer_unique_id placing valid orders}
+      - {name: aov, type: DOUBLE, description: Average order value (daily_gmv / order_count) in BRL}
+      - {name: gmv_7d_avg, type: DOUBLE, description: Trailing 7-calendar-day moving average of daily_gmv}
+      - {name: gmv_28d_avg, type: DOUBLE, description: Trailing 28-calendar-day moving average of daily_gmv}
+      - {name: orders_7d_avg, type: DOUBLE, description: Trailing 7-calendar-day moving average of order_count}
+      - {name: gmv_wow_delta, type: DOUBLE, description: Absolute GMV change vs same weekday 7 days prior}
+      - {name: gmv_wow_pct, type: DOUBLE, description: Relative GMV change vs same weekday 7 days prior}
+      - {name: gmv_mom_delta, type: DOUBLE, description: Absolute GMV change vs weekday-aligned 28 days prior}
+      - {name: gmv_mom_pct, type: DOUBLE, description: Relative GMV change vs weekday-aligned 28 days prior}
+      - {name: delivered_orders, type: HUGEINT, description: Count of orders purchased on order_date that reached delivered status}
+      - {name: late_orders, type: HUGEINT, description: Count of delivered orders arriving after estimated delivery date}
+      - {name: late_delivery_rate, type: DOUBLE, description: Share of delivered orders breaching estimated delivery SLA}
+
+  mart_cohort_retention:
+    sql_file: sql/marts/02_mart_cohort_retention.sql
+    description: Monthly customer acquisition cohorts tracked across Months 0..12 for repeat purchase retention and cumulative LTV.
+    grain: 1 row per (cohort_month, period_number)
+    primary_key: [cohort_month, period_number]
+    verified_kpis:
+      cohort_size: "COUNT(DISTINCT customer_unique_id) acquired in cohort_month"
+      retention_rate: "active_customers::DOUBLE / NULLIF(cohort_size, 0)"
+      cumulative_cohort_gmv: "SUM(period_gmv) OVER (PARTITION BY cohort_month ORDER BY period_number)"
+      cumulative_ltv: "cumulative_cohort_gmv / NULLIF(cohort_size, 0)"
+    columns:
+      - {name: cohort_month, type: DATE, description: First-purchase calendar month of the customer cohort}
+      - {name: period_number, type: INTEGER, description: Months elapsed since cohort acquisition (0 to 12)}
+      - {name: activity_month, type: DATE, description: Calendar month corresponding to cohort_month + period_number}
+      - {name: cohort_size, type: BIGINT, description: Distinct customers acquired in cohort_month}
+      - {name: active_customers, type: BIGINT, description: Distinct cohort customers purchasing in period_number}
+      - {name: period_orders, type: BIGINT, description: Distinct orders placed by cohort in period_number}
+      - {name: retention_rate, type: DOUBLE, description: Fraction of cohort active in period_number}
+      - {name: period_gmv, type: DOUBLE, description: Cohort GMV generated during period_number in BRL}
+      - {name: cumulative_cohort_gmv, type: DOUBLE, description: Cumulative GMV generated by cohort from Month 0 through period_number}
+      - {name: cumulative_ltv, type: DOUBLE, description: Cumulative GMV per acquired customer (LTV) in BRL}
+
+  mart_rfm_segments:
+    sql_file: sql/marts/03_mart_rfm_segments.sql
+    description: Customer-level Recency, Frequency, and Monetary quintiles via NTILE(5) mapped to lifecycle segments.
+    grain: 1 row per customer_unique_id
+    primary_key: [customer_unique_id]
+    verified_kpis:
+      recency_days: "DATE_DIFF('day', MAX(order_date), MAX(dataset_order_date) + 1)"
+      frequency_orders: "COUNT(DISTINCT order_id)"
+      monetary_gmv: "SUM(order_gmv)"
+      r_score: "NTILE(5) OVER (ORDER BY recency_days DESC, monetary_gmv ASC, customer_unique_id ASC)"
+      f_score: "NTILE(5) OVER (ORDER BY frequency_orders ASC, monetary_gmv ASC, recency_days DESC, customer_unique_id ASC)"
+      m_score: "NTILE(5) OVER (ORDER BY monetary_gmv ASC, frequency_orders ASC, customer_unique_id ASC)"
+    columns:
+      - {name: customer_unique_id, type: VARCHAR, description: Unique physical customer identifier}
+      - {name: customer_state, type: VARCHAR, description: Latest 2-letter Brazilian state code for buyer}
+      - {name: first_order_date, type: DATE, description: First commercial purchase date}
+      - {name: last_order_date, type: DATE, description: Most recent commercial purchase date}
+      - {name: recency_days, type: BIGINT, description: Days since most recent purchase relative to dataset snapshot}
+      - {name: frequency_orders, type: BIGINT, description: Total commercial orders placed by customer}
+      - {name: monetary_gmv, type: DOUBLE, description: Lifetime GMV spent in BRL}
+      - {name: avg_order_value, type: DOUBLE, description: Customer average order value in BRL}
+      - {name: r_score, type: BIGINT, description: Recency quintile score (1=oldest, 5=most recent)}
+      - {name: f_score, type: BIGINT, description: Frequency quintile score (1=lowest, 5=highest)}
+      - {name: m_score, type: BIGINT, description: Monetary quintile score (1=lowest, 5=highest)}
+      - {name: rfm_code, type: BIGINT, description: Three-digit composite RFM code (100*R + 10*F + M)}
+      - {name: rfm_total_score, type: BIGINT, description: Additive RFM score (R + F + M, range 3..15)}
+      - {name: rfm_segment, type: VARCHAR, description: Business lifecycle segment (Champions, Loyal, Potential Loyalist, Need Attention, At-Risk, Hibernating)}
+
+  mart_delivery_sla:
+    sql_file: sql/marts/04_mart_delivery_sla.sql
+    description: Logistics SLA decomposition across payment approval, seller carrier handoff, and last-mile carrier transit by state and category.
+    grain: 1 row per (customer_state, product_category_english)
+    primary_key: [customer_state, product_category_english]
+    verified_kpis:
+      avg_actual_delivery_days: "AVG((EPOCH(order_delivered_customer_date) - EPOCH(order_purchase_timestamp)) / 86400.0)"
+      avg_estimated_delivery_days: "AVG((EPOCH(order_estimated_delivery_date) - EPOCH(order_purchase_timestamp)) / 86400.0)"
+      avg_delivery_delta_days: "AVG((EPOCH(order_delivered_customer_date) - EPOCH(order_estimated_delivery_date)) / 86400.0)"
+      late_delivery_rate: "AVG(CASE WHEN CAST(order_delivered_customer_date AS DATE) > CAST(order_estimated_delivery_date AS DATE) THEN 1.0 ELSE 0.0 END)"
+    columns:
+      - {name: customer_state, type: VARCHAR, description: Buyer 2-letter Brazilian UF state code}
+      - {name: product_category_english, type: VARCHAR, description: English translated product category}
+      - {name: delivered_orders, type: BIGINT, description: Distinct delivered orders in state-category cell}
+      - {name: delivered_items, type: BIGINT, description: Delivered line items in state-category cell}
+      - {name: avg_actual_delivery_days, type: DOUBLE, description: Mean end-to-end purchase-to-doorstep days}
+      - {name: avg_estimated_delivery_days, type: DOUBLE, description: Mean promised delivery window in days}
+      - {name: avg_delivery_delta_days, type: DOUBLE, description: Mean actual minus estimated days (negative means early)}
+      - {name: avg_approval_delay_hours, type: DOUBLE, description: Mean hours from purchase to payment approval}
+      - {name: avg_seller_handoff_days, type: DOUBLE, description: Mean days from approval to carrier handoff}
+      - {name: avg_carrier_transit_days, type: DOUBLE, description: Mean days from carrier handoff to customer delivery}
+      - {name: late_deliveries, type: HUGEINT, description: Count of delivered items breaching estimated delivery date}
+      - {name: late_delivery_rate, type: DOUBLE, description: Fraction of delivered items arriving late}
+      - {name: state_category_late_rank, type: BIGINT, description: Within-state rank by late_delivery_rate descending}
+
+  mart_category_revenue:
+    sql_file: sql/marts/05_mart_category_revenue.sql
+    description: Product category commercial performance including GMV, freight burden, net item share, cancellation rate, and customer review score.
+    grain: 1 row per product_category_english
+    primary_key: [product_category_english]
+    verified_kpis:
+      total_gmv: "SUM(price + freight_value) WHERE order_status NOT IN ('canceled', 'unavailable')"
+      freight_to_revenue_ratio: "freight_total / NULLIF(item_revenue, 0)"
+      net_item_margin_ratio: "item_revenue / NULLIF(total_gmv, 0)"
+      cancel_rate: "canceled_orders::DOUBLE / NULLIF(total_orders, 0)"
+      revenue_share_pct: "total_gmv / NULLIF(SUM(total_gmv) OVER (), 0)"
+    columns:
+      - {name: product_category_english, type: VARCHAR, description: English product category name}
+      - {name: total_orders, type: BIGINT, description: All distinct orders containing category items}
+      - {name: fulfilled_orders, type: BIGINT, description: Non-canceled/non-unavailable distinct orders}
+      - {name: canceled_orders, type: BIGINT, description: Canceled or unavailable distinct orders}
+      - {name: units_sold, type: BIGINT, description: Commercial units sold}
+      - {name: item_revenue, type: DOUBLE, description: Net product price revenue in BRL}
+      - {name: freight_total, type: DOUBLE, description: Shipping freight total in BRL}
+      - {name: total_gmv, type: DOUBLE, description: Total GMV (item_revenue + freight_total) in BRL}
+      - {name: freight_to_revenue_ratio, type: DOUBLE, description: Ratio of shipping freight to product price revenue}
+      - {name: net_item_margin_ratio, type: DOUBLE, description: Product revenue share of total GMV (1 - freight share)}
+      - {name: cancel_rate, type: DOUBLE, description: Order cancellation/unavailability rate}
+      - {name: avg_review_score, type: DOUBLE, description: Mean order-level customer review score (1..5)}
+      - {name: revenue_share_pct, type: DOUBLE, description: Share of total marketplace GMV}
+      - {name: revenue_rank, type: BIGINT, description: Category rank by total_gmv descending}
+
+  mart_seller_performance:
+    sql_file: sql/marts/06_mart_seller_performance.sql
+    description: Seller-level commercial volume, carrier handoff SLA compliance, delivery SLA, and GMV/review percentiles.
+    grain: 1 row per seller_id
+    primary_key: [seller_id]
+    verified_kpis:
+      seller_gmv: "SUM(price + freight_value) WHERE order_status NOT IN ('canceled', 'unavailable')"
+      late_shipment_rate: "AVG(CASE WHEN order_delivered_carrier_date > shipping_limit_date THEN 1.0 ELSE 0.0 END)"
+      gmv_percentile: "PERCENT_RANK() OVER (ORDER BY seller_gmv ASC)"
+      review_score_percentile: "PERCENT_RANK() OVER (ORDER BY COALESCE(avg_review_score, 0.0) ASC, seller_gmv ASC)"
+    columns:
+      - {name: seller_id, type: VARCHAR, description: Unique merchant seller identifier}
+      - {name: seller_city, type: VARCHAR, description: Seller city}
+      - {name: seller_state, type: VARCHAR, description: Seller 2-letter Brazilian state code}
+      - {name: distinct_orders, type: BIGINT, description: Distinct commercial orders fulfilled by seller}
+      - {name: units_sold, type: BIGINT, description: Total commercial units sold by seller}
+      - {name: item_revenue, type: DOUBLE, description: Seller product revenue excluding freight in BRL}
+      - {name: freight_value, type: DOUBLE, description: Freight billed on seller items in BRL}
+      - {name: seller_gmv, type: DOUBLE, description: Total GMV generated by seller in BRL}
+      - {name: avg_item_price, type: DOUBLE, description: Mean item selling price in BRL}
+      - {name: late_shipment_rate, type: DOUBLE, description: Fraction of shipped items handed to carrier after shipping_limit_date}
+      - {name: late_delivery_rate, type: DOUBLE, description: Fraction of delivered items arriving after customer estimated date}
+      - {name: avg_review_score, type: DOUBLE, description: Mean customer review score on seller orders (1..5)}
+      - {name: gmv_percentile, type: DOUBLE, description: "Seller GMV percentile rank in [0, 1]"}
+      - {name: review_score_percentile, type: DOUBLE, description: "Seller review score percentile rank in [0, 1]"}
+      - {name: gmv_rank, type: BIGINT, description: Seller rank by seller_gmv descending}

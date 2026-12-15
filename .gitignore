@@ -1,0 +1,30 @@
+# Virtual environment & Python bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# DuckDB database binaries & write-ahead logs
+data/*.duckdb
+data/*.duckdb.wal
+data/*.db
+*.duckdb
+*.duckdb.wal
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Local-only interview preparation notes
+INTERVIEW_CHEATSHEET.md
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
